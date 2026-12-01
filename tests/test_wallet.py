@@ -214,3 +214,21 @@ def test_concurrent_transfers_preserve_total_and_nonnegative_balances(
     assert sum(balances) == 4_000
     assert all(balance >= 0 for balance in balances)
 
+
+def test_data_survives_application_restart(tmp_path: Path) -> None:
+    database_path = str(tmp_path / "persistent-wallet.db")
+    first_app = create_app(database_path)
+    with TestClient(first_app) as first_client:
+        account_id = create_account(first_client)
+        response = first_client.post(
+            f"/accounts/{account_id}/deposit", json={"amount": 750}
+        )
+        assert response.status_code == 200
+
+    restarted_app = create_app(database_path)
+    with TestClient(restarted_app) as restarted_client:
+        response = restarted_client.get(f"/accounts/{account_id}")
+
+    assert response.status_code == 200
+    assert response.json() == {"id": account_id, "balance": 750}
+
