@@ -10,6 +10,7 @@ from fastapi import FastAPI, Header, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.db import SQLITE_INTEGER_MAX, WalletDB, WalletError
 
@@ -69,6 +70,23 @@ def create_app(database_path: str | None = None) -> FastAPI:
         _: Request, exc: RequestValidationError
     ) -> JSONResponse:
         return error_response(400, "invalid_input", "Request input is invalid")
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_handler(
+        _: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        codes = {404: "not_found", 405: "method_not_allowed"}
+        message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": codes.get(exc.status_code, "http_error"),
+                    "message": message,
+                }
+            },
+            headers=exc.headers,
+        )
 
     @app.get("/health")
     def health() -> dict[str, str]:

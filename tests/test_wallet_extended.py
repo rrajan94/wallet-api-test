@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from random import Random
 
 import pytest
 from fastapi.testclient import TestClient
@@ -384,6 +385,23 @@ def test_same_key_sent_concurrently_moves_money_once(
     assert ledger_count(database_path) == 1
 
 
+def test_concurrent_same_key_with_different_bodies_moves_money_once(
+    wallet: tuple[TestClient, Path],
+) -> None:
+    client, database_path = wallet
+    account_id = create_account(client)
+
+    def send(amount: int):
+        return deposit(client, account_id, amount, "concurrent-conflict")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(send, [25, 40]))
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses == [200, 409]
+    assert client.get(f"/accounts/{account_id}").json()["balance"] in {25, 40}
+    assert ledger_count(database_path) == 1
+
+
 def test_concurrent_overdrafts_only_spend_available_balance(
     wallet: tuple[TestClient, Path],
 ) -> None:
@@ -439,6 +457,42 @@ def test_concurrent_deposits_are_not_lost(wallet: tuple[TestClient, Path]) -> No
     assert [response.status_code for response in responses] == [200] * len(amounts)
     assert client.get(f"/accounts/{account_id}").json()["balance"] == sum(amounts)
     assert ledger_count(database_path) == len(amounts)
+
+
+def test_random_concurrent_transfers_preserve_invariants(
+    wallet: tuple[TestClient, Path],
+) -> None:
+    client, database_path = wallet
+    account_ids = [create_account(client) for _ in range(6)]
+    for account_id in account_ids:
+        assert deposit(client, account_id, 500).status_code == 200
+    random = Random(20261201)
+    requests = []
+    for _ in range(250):
+        source = random.choice(account_ids)
+        destination = random.choice([item for item in account_ids if item != source])
+        requests.append((source, destination, random.randint(1, 25)))
+
+    def send(request: tuple[int, int, int]):
+        return transfer(client, request[0], request[1], request[2])
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        responses = list(executor.map(send, requests))
+    assert {response.status_code for response in responses} <= {201, 409}
+    for response in responses:
+        if response.status_code == 409:
+            assert response.json()["error"]["code"] == "insufficient_funds"
+    balances = [
+        client.get(f"/accounts/{account_id}").json()["balance"]
+        for account_id in account_ids
+    ]
+    assert sum(balances) == 3_000
+    assert all(balance >= 0 for balance in balances)
+    with sqlite3.connect(database_path) as connection:
+        locked_errors = connection.execute(
+            "SELECT COUNT(*) FROM ledger WHERE amount <= 0"
+        ).fetchone()[0]
+    assert locked_errors == 0
 
 
 @pytest.mark.parametrize("key", ["", "   ", "x" * 256])
@@ -516,4 +570,7 @@ def test_wrong_methods_and_unknown_routes(
     client, _ = wallet
     response = client.request(method, path)
     assert response.status_code == expected
+    assert_error_envelope(response)
+    if expected == 405:
+        assert "allow" in response.headers
 
