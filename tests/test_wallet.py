@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -174,4 +175,42 @@ def test_idempotency_key_reuse_with_different_body_conflicts(
     assert conflict.status_code == 409
     assert conflict.json()["error"]["code"] == "idempotency_conflict"
     assert client.get(f"/accounts/{account_id}").json()["balance"] == 100
+
+
+def test_concurrent_transfers_preserve_total_and_nonnegative_balances(
+    client: TestClient,
+) -> None:
+    account_ids = [create_account(client) for _ in range(4)]
+    for account_id in account_ids:
+        response = client.post(
+            f"/accounts/{account_id}/deposit", json={"amount": 1_000}
+        )
+        assert response.status_code == 200
+
+    transfers = [
+        (account_ids[index % 4], account_ids[(index + 1) % 4])
+        for index in range(200)
+    ]
+
+    def send_transfer(pair: tuple[int, int]) -> int:
+        source, destination = pair
+        return client.post(
+            "/transfers",
+            json={
+                "from_account_id": source,
+                "to_account_id": destination,
+                "amount": 3,
+            },
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        statuses = list(executor.map(send_transfer, transfers))
+
+    assert statuses == [201] * len(transfers)
+    balances = [
+        client.get(f"/accounts/{account_id}").json()["balance"]
+        for account_id in account_ids
+    ]
+    assert sum(balances) == 4_000
+    assert all(balance >= 0 for balance in balances)
 
