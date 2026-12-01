@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator
 
-from fastapi import FastAPI, Path, Request
+from fastapi import FastAPI, Header, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictInt
@@ -27,6 +29,21 @@ def error_response(status_code: int, code: str, message: str) -> JSONResponse:
         status_code=status_code,
         content={"error": {"code": code, "message": message}},
     )
+
+
+def request_hash(data: dict[str, int]) -> str:
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_idempotency_key(value: str | None) -> str | None:
+    if value is not None and (not value.strip() or len(value) > 255):
+        raise WalletError(
+            "invalid_idempotency_key",
+            "Idempotency-Key must contain 1 to 255 characters",
+            400,
+        )
+    return value
 
 
 def create_app(database_path: str | None = None) -> FastAPI:
@@ -66,14 +83,21 @@ def create_app(database_path: str | None = None) -> FastAPI:
 
     @app.post("/accounts/{account_id}/deposit")
     def deposit(
-        account_id: Annotated[int, Path(gt=0)], request: AmountRequest
+        account_id: Annotated[int, Path(gt=0)],
+        request: AmountRequest,
+        idempotency_key: Annotated[str | None, Header()] = None,
     ) -> dict[str, int]:
         if request.amount <= 0:
             raise WalletError("invalid_amount", "Amount must be positive", 400)
-        return db.deposit(account_id, request.amount)
+        key = validate_idempotency_key(idempotency_key)
+        body = {"amount": request.amount}
+        return db.deposit(account_id, request.amount, key, request_hash(body))
 
     @app.post("/transfers", status_code=201)
-    def transfer(request: TransferRequest) -> dict[str, object]:
+    def transfer(
+        request: TransferRequest,
+        idempotency_key: Annotated[str | None, Header()] = None,
+    ) -> dict[str, object]:
         if request.amount <= 0:
             raise WalletError("invalid_amount", "Amount must be positive", 400)
         if request.from_account_id <= 0 or request.to_account_id <= 0:
@@ -84,8 +108,14 @@ def create_app(database_path: str | None = None) -> FastAPI:
             raise WalletError(
                 "same_account", "Transfer accounts must be different", 400
             )
+        key = validate_idempotency_key(idempotency_key)
+        body = request.model_dump()
         return db.transfer(
-            request.from_account_id, request.to_account_id, request.amount
+            request.from_account_id,
+            request.to_account_id,
+            request.amount,
+            key,
+            request_hash(body),
         )
 
     return app

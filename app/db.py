@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,16 @@ class WalletDB:
                     amount INTEGER NOT NULL CHECK (amount > 0),
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    scope TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    response_status INTEGER NOT NULL,
+                    response_body TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (scope, key)
+                );
                 """
             )
 
@@ -70,10 +81,76 @@ class WalletDB:
             raise WalletError("account_not_found", "Account not found", 404)
         return {"id": row["id"], "balance": row["balance"]}
 
-    def deposit(self, account_id: int, amount: int) -> dict[str, int]:
+    @staticmethod
+    def _saved_response(
+        connection: sqlite3.Connection,
+        scope: str,
+        idempotency_key: str | None,
+        request_hash: str,
+    ) -> dict[str, Any] | None:
+        if idempotency_key is None:
+            return None
+        row = connection.execute(
+            """
+            SELECT request_hash, response_body
+            FROM idempotency_keys
+            WHERE scope = ? AND key = ?
+            """,
+            (scope, idempotency_key),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["request_hash"] != request_hash:
+            raise WalletError(
+                "idempotency_conflict",
+                "Idempotency key was already used with a different request",
+                409,
+            )
+        return json.loads(row["response_body"])
+
+    @staticmethod
+    def _save_response(
+        connection: sqlite3.Connection,
+        scope: str,
+        idempotency_key: str | None,
+        request_hash: str,
+        status_code: int,
+        response: dict[str, Any],
+    ) -> None:
+        if idempotency_key is None:
+            return
+        connection.execute(
+            """
+            INSERT INTO idempotency_keys
+                (scope, key, request_hash, response_status, response_body)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                scope,
+                idempotency_key,
+                request_hash,
+                status_code,
+                json.dumps(response, sort_keys=True, separators=(",", ":")),
+            ),
+        )
+
+    def deposit(
+        self,
+        account_id: int,
+        amount: int,
+        idempotency_key: str | None = None,
+        request_hash: str = "",
+    ) -> dict[str, int]:
         with self.connect() as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                scope = f"deposit:{account_id}"
+                saved = self._saved_response(
+                    connection, scope, idempotency_key, request_hash
+                )
+                if saved is not None:
+                    connection.commit()
+                    return saved
                 row = connection.execute(
                     "SELECT balance FROM accounts WHERE id = ?", (account_id,)
                 ).fetchone()
@@ -92,18 +169,39 @@ class WalletDB:
                     """,
                     (account_id, amount),
                 )
+                response = {"id": account_id, "balance": new_balance}
+                self._save_response(
+                    connection,
+                    scope,
+                    idempotency_key,
+                    request_hash,
+                    200,
+                    response,
+                )
                 connection.commit()
-                return {"id": account_id, "balance": new_balance}
+                return response
             except Exception:
                 connection.rollback()
                 raise
 
     def transfer(
-        self, from_account_id: int, to_account_id: int, amount: int
+        self,
+        from_account_id: int,
+        to_account_id: int,
+        amount: int,
+        idempotency_key: str | None = None,
+        request_hash: str = "",
     ) -> dict[str, Any]:
         with self.connect() as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                scope = "transfer"
+                saved = self._saved_response(
+                    connection, scope, idempotency_key, request_hash
+                )
+                if saved is not None:
+                    connection.commit()
+                    return saved
                 rows = connection.execute(
                     "SELECT id, balance FROM accounts WHERE id IN (?, ?)",
                     (from_account_id, to_account_id),
@@ -132,8 +230,7 @@ class WalletDB:
                     """,
                     (from_account_id, to_account_id, amount),
                 )
-                connection.commit()
-                return {
+                response = {
                     "transfer": {
                         "id": cursor.lastrowid,
                         "from_account_id": from_account_id,
@@ -141,6 +238,16 @@ class WalletDB:
                         "amount": amount,
                     }
                 }
+                self._save_response(
+                    connection,
+                    scope,
+                    idempotency_key,
+                    request_hash,
+                    201,
+                    response,
+                )
+                connection.commit()
+                return response
             except Exception:
                 connection.rollback()
                 raise

@@ -121,3 +121,57 @@ def test_missing_and_same_accounts_return_documented_errors(
     assert same.status_code == 400
     assert same.json()["error"]["code"] == "same_account"
 
+
+def test_idempotent_deposit_is_applied_once(client: TestClient) -> None:
+    account_id = create_account(client)
+    headers = {"Idempotency-Key": "deposit-001"}
+
+    first = client.post(
+        f"/accounts/{account_id}/deposit", json={"amount": 500}, headers=headers
+    )
+    replay = client.post(
+        f"/accounts/{account_id}/deposit", json={"amount": 500}, headers=headers
+    )
+
+    assert first.status_code == replay.status_code == 200
+    assert replay.json() == first.json()
+    assert client.get(f"/accounts/{account_id}").json()["balance"] == 500
+
+
+def test_idempotent_transfer_is_applied_once(client: TestClient) -> None:
+    source = create_account(client)
+    destination = create_account(client)
+    client.post(f"/accounts/{source}/deposit", json={"amount": 500})
+    request = {
+        "from_account_id": source,
+        "to_account_id": destination,
+        "amount": 125,
+    }
+    headers = {"Idempotency-Key": "transfer-001"}
+
+    first = client.post("/transfers", json=request, headers=headers)
+    replay = client.post("/transfers", json=request, headers=headers)
+
+    assert first.status_code == replay.status_code == 201
+    assert replay.json() == first.json()
+    assert client.get(f"/accounts/{source}").json()["balance"] == 375
+    assert client.get(f"/accounts/{destination}").json()["balance"] == 125
+
+
+def test_idempotency_key_reuse_with_different_body_conflicts(
+    client: TestClient,
+) -> None:
+    account_id = create_account(client)
+    headers = {"Idempotency-Key": "deposit-conflict"}
+    client.post(
+        f"/accounts/{account_id}/deposit", json={"amount": 100}, headers=headers
+    )
+
+    conflict = client.post(
+        f"/accounts/{account_id}/deposit", json={"amount": 200}, headers=headers
+    )
+
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_conflict"
+    assert client.get(f"/accounts/{account_id}").json()["balance"] == 100
+
