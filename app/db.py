@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any
 
 
+SQLITE_INTEGER_MAX = 2**63 - 1
+
+
 class WalletError(Exception):
     def __init__(self, code: str, message: str, status_code: int) -> None:
         super().__init__(message)
@@ -158,6 +161,12 @@ class WalletDB:
                     raise WalletError("account_not_found", "Account not found", 404)
 
                 new_balance = row["balance"] + amount
+                if new_balance > SQLITE_INTEGER_MAX:
+                    raise WalletError(
+                        "balance_overflow",
+                        "Balance exceeds supported maximum",
+                        400,
+                    )
                 connection.execute(
                     "UPDATE accounts SET balance = ? WHERE id = ?",
                     (new_balance, account_id),
@@ -212,6 +221,12 @@ class WalletDB:
                 if accounts[from_account_id] < amount:
                     raise WalletError(
                         "insufficient_funds", "Insufficient funds", 409
+                    )
+                if accounts[to_account_id] > SQLITE_INTEGER_MAX - amount:
+                    raise WalletError(
+                        "balance_overflow",
+                        "Balance exceeds supported maximum",
+                        400,
                     )
 
                 connection.execute(

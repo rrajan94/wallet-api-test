@@ -9,19 +9,22 @@ from typing import Annotated, AsyncIterator
 from fastapi import FastAPI, Header, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from app.db import WalletDB, WalletError
+from app.db import SQLITE_INTEGER_MAX, WalletDB, WalletError
+
+
+SQLiteInteger = Annotated[StrictInt, Field(le=SQLITE_INTEGER_MAX)]
 
 
 class AmountRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    amount: StrictInt
+    amount: SQLiteInteger
 
 
 class TransferRequest(AmountRequest):
-    from_account_id: StrictInt
-    to_account_id: StrictInt
+    from_account_id: SQLiteInteger
+    to_account_id: SQLiteInteger
 
 
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:
@@ -77,13 +80,13 @@ def create_app(database_path: str | None = None) -> FastAPI:
 
     @app.get("/accounts/{account_id}")
     def get_account(
-        account_id: Annotated[int, Path(gt=0)],
+        account_id: Annotated[int, Path(gt=0, le=SQLITE_INTEGER_MAX)],
     ) -> dict[str, int]:
         return db.get_account(account_id)
 
     @app.post("/accounts/{account_id}/deposit")
     def deposit(
-        account_id: Annotated[int, Path(gt=0)],
+        account_id: Annotated[int, Path(gt=0, le=SQLITE_INTEGER_MAX)],
         request: AmountRequest,
         idempotency_key: Annotated[str | None, Header()] = None,
     ) -> dict[str, int]:

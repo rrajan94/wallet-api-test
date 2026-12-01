@@ -164,6 +164,39 @@ def test_cumulative_deposit_overflow_is_rejected_cleanly(
     assert ledger_count(database_path) == 1
 
 
+def test_transfer_receiver_overflow_is_rejected_without_changes(
+    wallet: tuple[TestClient, Path],
+) -> None:
+    client, database_path = wallet
+    source, destination = create_account(client), create_account(client)
+    assert deposit(client, source, 1).status_code == 200
+    assert deposit(client, destination, 2**63 - 1).status_code == 200
+    response = transfer(client, source, destination, 1)
+    assert response.status_code == 400
+    assert_error_envelope(response)
+    assert client.get(f"/accounts/{source}").json()["balance"] == 1
+    assert client.get(f"/accounts/{destination}").json()["balance"] == 2**63 - 1
+    assert ledger_count(database_path) == 2
+
+
+def test_transfer_rejects_values_beyond_sqlite_integer_range(
+    wallet: tuple[TestClient, Path],
+) -> None:
+    client, database_path = wallet
+    source, destination = create_account(client), create_account(client)
+    response = client.post(
+        "/transfers",
+        json={
+            "from_account_id": source,
+            "to_account_id": destination,
+            "amount": 2**63,
+        },
+    )
+    assert response.status_code == 400
+    assert_error_envelope(response)
+    assert ledger_count(database_path) == 0
+
+
 def test_deposit_to_unknown_account_writes_nothing(
     wallet: tuple[TestClient, Path],
 ) -> None:
