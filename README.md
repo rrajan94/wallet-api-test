@@ -4,7 +4,7 @@ A small FastAPI and SQLite service in which accounts hold balances in integer
 paise. It supports account creation, deposits, transfers, balance reads, and
 safe retries with idempotency keys.
 
-Live URL: `<add Railway URL after deployment>`
+Live URL: [https://wallet-api-production-84033c52.up.railway.app](https://wallet-api-production-84033c52.up.railway.app/)
 
 ## Run locally
 
