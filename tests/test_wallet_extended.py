@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import os
+import socket
 import sqlite3
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from random import Random
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -532,6 +538,90 @@ def test_persistence_includes_ledger_and_idempotent_replay(tmp_path: Path) -> No
         assert replay.json() == original.json()
         assert restarted.get(f"/accounts/{source}").json()["balance"] == 175
         assert restarted.get(f"/accounts/{destination}").json()["balance"] == 125
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM ledger").fetchone()[0] == 2
+        assert (
+            connection.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone()[0]
+            == 2
+        )
+
+
+def test_data_and_idempotency_survive_server_process_restart(tmp_path: Path) -> None:
+    database_path = tmp_path / "process-persistent.db"
+    repository_root = Path(__file__).resolve().parents[1]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    environment = os.environ.copy()
+    environment.update({"DATABASE_PATH": str(database_path), "PORT": str(port)})
+
+    def start_server() -> subprocess.Popen[bytes]:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "app"],
+            cwd=repository_root,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise AssertionError("wallet server exited during startup")
+            try:
+                if httpx.get(f"{base_url}/health", timeout=0.2).status_code == 200:
+                    return process
+            except httpx.HTTPError:
+                time.sleep(0.05)
+        process.terminate()
+        process.wait(timeout=5)
+        raise AssertionError("wallet server did not become healthy")
+
+    def stop_server(process: subprocess.Popen[bytes]) -> None:
+        process.terminate()
+        process.wait(timeout=5)
+
+    first_process = start_server()
+    try:
+        source = httpx.post(f"{base_url}/accounts").json()["id"]
+        destination = httpx.post(f"{base_url}/accounts").json()["id"]
+        deposit_response = httpx.post(
+            f"{base_url}/accounts/{source}/deposit",
+            json={"amount": 300},
+            headers={"Idempotency-Key": "process-deposit"},
+        )
+        assert deposit_response.status_code == 200
+        request = {
+            "from_account_id": source,
+            "to_account_id": destination,
+            "amount": 125,
+        }
+        original = httpx.post(
+            f"{base_url}/transfers",
+            json=request,
+            headers={"Idempotency-Key": "process-transfer"},
+        )
+        assert original.status_code == 201
+    finally:
+        stop_server(first_process)
+
+    restarted_process = start_server()
+    try:
+        replay = httpx.post(
+            f"{base_url}/transfers",
+            json=request,
+            headers={"Idempotency-Key": "process-transfer"},
+        )
+        assert replay.status_code == original.status_code
+        assert replay.json() == original.json()
+        assert httpx.get(f"{base_url}/accounts/{source}").json()["balance"] == 175
+        assert (
+            httpx.get(f"{base_url}/accounts/{destination}").json()["balance"]
+            == 125
+        )
+    finally:
+        stop_server(restarted_process)
+
     with sqlite3.connect(database_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM ledger").fetchone()[0] == 2
         assert (
